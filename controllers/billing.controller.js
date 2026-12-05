@@ -1,6 +1,6 @@
 import razorpay from "../config/razorpay.js";
 import billing from "../models/billing.model.js";
-import crypto from "crypto"
+import crypto from "crypto";
 
 const PLANS = {
   starter: {
@@ -17,7 +17,7 @@ export const createOrder = async (req, res) => {
 
     if (!plan) {
       return res.status(400).json({
-        success: true,
+        success: false,
         message: "Invalid plan",
       });
     }
@@ -25,7 +25,7 @@ export const createOrder = async (req, res) => {
     const order = await razorpay.orders.create({
       amount: plan.amount * 100,
       currency: "INR",
-      receipt: `receipt_${Date.now()}`,
+      receipt: `rcpt_${Date.now()}`,
     });
 
     await billing.create({
@@ -37,76 +37,83 @@ export const createOrder = async (req, res) => {
     });
 
     return res.status(201).json({
-        success: true,
-        order
-    })
-
+      success: true,
+      order,
+      key: process.env.RAZORPAY_KEY_ID,
+    });
   } catch (error) {
     console.log(error);
     return res.status(500).json({
       success: false,
-      message: "Failed to create order"  
-    })
-    
+      message: "Failed to create order",
+    });
   }
 };
 
 export const verifyPayment = async (req, res) => {
-    try {
-        const {
-            razorpay_order_id,
-            razorpay_payment_id,
-            razorpay_signature,
-        } = req.body
+  try {
+    const { razorpay_order_id, razorpay_payment_id, razorpay_signature } =
+      req.body;
+    const userId = req.headers["x-user-id"];
 
-        const payment = await billing.findOne({
-            razorpayOrderId: razorpay_order_id
-        })
+    const payment = await billing.findOne({
+      razorpayOrderId: razorpay_order_id,
+      userId,
+    });
 
-        if (!payment) {
-            return res.status(400).json({
-                success: false,
-                message: "Payment not found"
-            })
-        }
+    if (!payment) {
+      return res.status(400).json({
+        success: false,
+        message: "Payment not found",
+      });
+    }
 
-        const gensign = crypto.createHmac("sha256", process.env.RAZORPAY_KEY_SECRET).update(`${razorpay_order_id}|${razorpay_payment_id}`)`).digest("hex")
-        if (gensign !== razorpay_signature) {
-            payment.status = "failed";
-            await payment.save()
-            
-            return res.status(400).json({
-                success: false,
-                message: "Payment verification failed"
-            }) 
-        }
+    if (payment.status === "paid") {
+      return res.status(200).json({
+        success: true,
+        message: "Payment already verified",
+      });
+    }
 
-        if (payment.status === "paid") {
-            return res.status(200).json({
-                success: true,
-                message: "Payment already verified"
-            })
-        }
+    const gensign = crypto
+      .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
+      .update(`${razorpay_order_id}|${razorpay_payment_id}`)
+      .digest("hex");
 
-        payment.status = "paid"
-        payment.razorpayPaymentId = razorpay_payment_id
-        payment.razorpaySignature = razorpay_signature
+    if (gensign !== razorpay_signature) {
+      payment.status = "failed";
+      await payment.save();
 
-        await payment.save()
+      return res.status(400).json({
+        success: false,
+        message: "Payment verification failed",
+      });
+    }
 
-        return res.status(200).json({
-            success: true,
-            message: "Payment successful"
-        })
+    payment.status = "paid";
+    payment.razorpayPaymentId = razorpay_payment_id;
+    payment.razorpaySignature = razorpay_signature;
+    await payment.save();
 
-    } catch (error) {
-         console.error(error);
+    // TODO: add payment.interviewCoins to the user (internal auth endpoint)
+
+    return res.status(200).json({
+      success: true,
+      message: "Payment successful",
+      coins: payment.interviewCoins,
+    });
+  } catch (error) {
+    console.error(error);
 
     if (req.body?.razorpay_order_id) {
-      await Payment.findOneAndUpdate(
-        { razorpayOrderId: req.body.razorpay_order_id, status: "created" },
-        { status: "failed" }
-      );
+      try {
+        await billing.findOneAndUpdate(
+          { razorpayOrderId: req.body.razorpay_order_id, status: "created" },
+          { status: "failed" }
+        );
+      } catch (e) {
+        console.error(e);
+      }
     }
 
     return res.status(500).json({
