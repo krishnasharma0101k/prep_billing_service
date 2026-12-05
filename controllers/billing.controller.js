@@ -70,7 +70,7 @@ export const verifyPayment = async (req, res) => {
             })
         }
 
-        const gensign = crypto.createHmac("sha256", process.env.RAZORPAY_KEY_SECRET).update(`${razorpay_order_id} ${razorpay_payment_id}`).digest("hex")
+        const gensign = crypto.createHmac("sha256", process.env.RAZORPAY_KEY_SECRET).update(`${razorpay_order_id}|${razorpay_payment_id}`)`).digest("hex")
         if (gensign !== razorpay_signature) {
             payment.status = "failed";
             await payment.save()
