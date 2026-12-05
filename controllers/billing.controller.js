@@ -62,17 +62,9 @@ export const verifyPayment = async (req, res) => {
     });
 
     if (!payment) {
-      return res.status(400).json({
-        success: false,
-        message: "Payment not found",
-      });
-    }
-
-    if (payment.status === "paid") {
-      return res.status(200).json({
-        success: true,
-        message: "Payment already verified",
-      });
+      return res
+        .status(400)
+        .json({ success: false, message: "Payment not found" });
     }
 
     const gensign = crypto
@@ -81,44 +73,70 @@ export const verifyPayment = async (req, res) => {
       .digest("hex");
 
     if (gensign !== razorpay_signature) {
-      payment.status = "failed";
-      await payment.save();
+      if (payment.status === "created") {
+        payment.status = "failed";
+        await payment.save();
+      }
+      return res
+        .status(400)
+        .json({ success: false, message: "Payment verification failed" });
+    }
 
-      return res.status(400).json({
+    if (payment.status !== "paid") {
+      payment.status = "paid";
+      payment.razorpayPaymentId = razorpay_payment_id;
+      payment.razorpaySignature = razorpay_signature;
+      await payment.save();
+    }
+
+    // claim the credit atomically so it only happens once
+    const claimed = await billing.findOneAndUpdate(
+      { _id: payment._id, coinsAdded: false },
+      { coinsAdded: true }
+    );
+
+    if (!claimed) {
+      return res
+        .status(200)
+        .json({ success: true, message: "Coins already added" });
+    }
+
+    try {
+      const r = await fetch(
+        `${process.env.AUTH_SERVICE_URL}/internal/add-coins`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-internal-key": process.env.INTERNAL_API_KEY,
+          },
+          body: JSON.stringify({
+            userId: payment.userId,
+            coins: payment.interviewCoins,
+          }),
+        }
+      );
+
+      const data = await r.json();
+      if (!r.ok) throw new Error(data.message || "add coins failed");
+
+      return res.status(200).json({
+        success: true,
+        message: "Payment successful",
+        interviewCoin: data.interviewCoin,
+      });
+    } catch (err) {
+      console.error("credit failed:", err);
+      await billing.findByIdAndUpdate(payment._id, { coinsAdded: false });
+      return res.status(502).json({
         success: false,
-        message: "Payment verification failed",
+        message: "Paid, but coins not added yet. Contact support.",
       });
     }
-
-    payment.status = "paid";
-    payment.razorpayPaymentId = razorpay_payment_id;
-    payment.razorpaySignature = razorpay_signature;
-    await payment.save();
-
-    // TODO: add payment.interviewCoins to the user (internal auth endpoint)
-
-    return res.status(200).json({
-      success: true,
-      message: "Payment successful",
-      coins: payment.interviewCoins,
-    });
   } catch (error) {
     console.error(error);
-
-    if (req.body?.razorpay_order_id) {
-      try {
-        await billing.findOneAndUpdate(
-          { razorpayOrderId: req.body.razorpay_order_id, status: "created" },
-          { status: "failed" }
-        );
-      } catch (e) {
-        console.error(e);
-      }
-    }
-
-    return res.status(500).json({
-      success: false,
-      message: "Payment verification failed",
-    });
+    return res
+      .status(500)
+      .json({ success: false, message: "Payment verification failed" });
   }
 };
